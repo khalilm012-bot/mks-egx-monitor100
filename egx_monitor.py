@@ -179,3 +179,5 @@ def send_telegram_report(force: bool = False) -> bool:
     except Exception as e:
         print("Telegram send error:", e)
         return False
+def build_telegram_report(*args, **kwargs):
+    return ""
