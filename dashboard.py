@@ -6,8 +6,8 @@ import streamlit as st
 
 import egx_monitor as _egx
 
-BASE_DIR = getattr(_egx, "BASE_DIR", Path(__file__).resolve().parent)
-DATA_DIR = getattr(_egx, "DATA_DIR", BASE_DIR / "data")
+BASE_DIR = Path(getattr(_egx, "BASE_DIR", Path(__file__).resolve().parent))
+DATA_DIR = Path(getattr(_egx, "DATA_DIR", BASE_DIR / "data"))
 
 
 def _fallback_load_json(path, default):
@@ -86,6 +86,33 @@ def _fallback_send_telegram_message(message: str) -> bool:
             return '"ok":true' in body.lower()
     except Exception:
         return False
+
+
+def _to_plain_dict(obj) -> dict:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        try:
+            return obj.model_dump()
+        except Exception:
+            pass
+    if hasattr(obj, "dict"):
+        try:
+            return obj.dict()
+        except Exception:
+            pass
+    if hasattr(obj, "__dict__"):
+        return dict(vars(obj))
+    return {}
+
+
+def _report_get(report_dict: dict, keys, default=None):
+    for k in keys:
+        if k in report_dict and report_dict[k] is not None:
+            return report_dict[k]
+    return default
 
 
 load_json = getattr(_egx, "load_json", _fallback_load_json)
@@ -213,14 +240,14 @@ def calc_fv_rating_from_prices(row: pd.Series) -> str:
 
 
 logo_candidates = [
-    Path(BASE_DIR) / "assets" / "mks_logo.png",
-    Path(BASE_DIR) / "assets" / "mks_logo.jpg",
-    Path(BASE_DIR) / "assets" / "logo.png",
+    BASE_DIR / "assets" / "mks_logo.png",
+    BASE_DIR / "assets" / "mks_logo.jpg",
+    BASE_DIR / "assets" / "logo.png",
 ]
 logo_path = next((p for p in logo_candidates if p.exists()), None)
 
-watchlist = load_json(Path(DATA_DIR) / "watchlist.json", {"rules": {}, "indices": {}})
-volume_data = load_json(Path(DATA_DIR) / "volume_history.json", {"sessions": []})
+watchlist = load_json(DATA_DIR / "watchlist.json", {"rules": {}, "indices": {}})
+volume_data = load_json(DATA_DIR / "volume_history.json", {"sessions": []})
 
 with st.sidebar:
     st.markdown("### التحكم وتليجرام")
@@ -232,12 +259,14 @@ with st.sidebar:
     session_date = st.text_input("تاريخ الجلسة", value="2026-12-29")
     turnover_b = st.number_input("حجم تداول الأسهم (مليار جنيه)", min_value=0.0, value=9.5, step=0.5)
     if st.button("حفظ الجلسة", use_container_width=True):
-        sessions = volume_data.get("sessions", [])
+        sessions = volume_data.get("sessions", []) if isinstance(volume_data, dict) else []
         sessions = [s for s in sessions if s.get("date") != session_date]
         sessions.append({"date": session_date, "stocks_turnover_egp": float(turnover_b) * 1e9})
         sessions.sort(key=lambda x: x["date"])
+        if not isinstance(volume_data, dict):
+            volume_data = {}
         volume_data["sessions"] = sessions
-        save_json(Path(DATA_DIR) / "volume_history.json", volume_data)
+        save_json(DATA_DIR / "volume_history.json", volume_data)
         st.success("تم حفظ الجلسة وتحديث فلتر 3 جلسات.")
 
 if refresh_clicked:
@@ -246,7 +275,8 @@ if refresh_clicked:
 
 @st.cache_data(ttl=300, show_spinner="جاري تحديث البيانات...")
 def run_evaluation(wl_raw: str, vol_raw: str) -> dict:
-    return evaluate_universe(json.loads(wl_raw), json.loads(vol_raw))
+    raw = evaluate_universe(json.loads(wl_raw), json.loads(vol_raw))
+    return _to_plain_dict(raw)
 
 
 report = run_evaluation(
@@ -273,9 +303,12 @@ with col_title:
     )
 
 with col_status:
-    vols = report.get("last_3_sessions_egp", [])
-    vols_text = " | ".join(f"{float(v) / 1e9:.2f}B" for v in vols)
-    if report.get("liquidity_warning"):
+    vols = _report_get(report, ["last_3_sessions_egp", "last_3_sessions", "recent_volumes_egp"], [])
+    if not isinstance(vols, (list, tuple)):
+        vols = []
+    vols_text = " | ".join(f"{float(v) / 1e9:.2f}B" for v in vols if v is not None)
+    liq_warn = bool(_report_get(report, ["liquidity_warning", "low_liquidity"], False))
+    if liq_warn:
         st.markdown(
             f"<div class='mks-card mks-warn'>تحذير سيولة: 3 جلسات تحت 10 مليار<br><span dir='ltr'>{vols_text}</span></div>",
             unsafe_allow_html=True,
@@ -286,8 +319,10 @@ with col_status:
             unsafe_allow_html=True,
         )
 
-df = pd.DataFrame(report.get("rows", []))
-sec_df = pd.DataFrame(report.get("sector_stats", []))
+rows_data = _report_get(report, ["rows", "stocks", "results"], [])
+sec_data = _report_get(report, ["sector_stats", "sectors"], [])
+df = pd.DataFrame(rows_data if isinstance(rows_data, list) else [])
+sec_df = pd.DataFrame(sec_data if isinstance(sec_data, list) else [])
 if df.empty:
     st.warning("لا توجد بيانات متاحة حالياً. تأكد من الاتصال أو وجود كاش محلي.")
     st.stop()
@@ -358,7 +393,9 @@ if selected_sector != "الكل":
 if selected_verdict != "الكل":
     filtered = filtered[filtered["overall_verdict"] == selected_verdict]
 
-sector_weak_map = report.get("sector_weakness", {})
+sector_weak_map = _report_get(report, ["sector_weakness"], {})
+if not isinstance(sector_weak_map, dict):
+    sector_weak_map = {}
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("الأسهم المعروضة", len(filtered))
 k2.metric("أسهم تقييمها كويس", int((filtered["overall_verdict"] == "كويس").sum()))
