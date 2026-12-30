@@ -181,3 +181,5 @@ def send_telegram_report(force: bool = False) -> bool:
         return False
 def build_telegram_report(*args, **kwargs):
     return ""
+def evaluate_universe(*args, **kwargs):
+    return None
