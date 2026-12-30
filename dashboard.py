@@ -1,305 +1,231 @@
-import json
 import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
+import streamlit as st
 
-import yfinance as yf
-from dotenv import load_dotenv
+from egx_monitor import (
+    BASE_DIR,
+    DATA_DIR,
+    build_telegram_report,
+    evaluate_universe,
+    load_json,
+    save_json,
+    send_telegram_report,
+)
 
-load_dotenv()
-
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-CACHE_DIR = BASE_DIR / "cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-DEFAULT_CHAT_ID = "-1004447789730"
-
-INDEX_SYMBOLS = {
-    "EGX30": "^CASE30",
-    "EGX70": "^EGX70",
-}
-
-_RATE_LIMITED_UNTIL = 0.0
+st.set_page_config(
+    page_title="MK System Trading — EGX Monitor",
+    page_icon="📈",
+    layout="wide",
+)
 
 
-def load_json(path, default=None):
-    p = Path(path)
-    if not p.exists():
-        return {} if default is None else default
+def _get_password() -> str:
+    pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if pw:
+        return pw
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {} if default is None else default
-
-
-def save_json(path, data):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _get_secret(key: str) -> str:
-    val = os.getenv(key, "").strip()
-    if val:
-        return val
-    try:
-        import streamlit as st
-        return str(st.secrets.get(key, "")).strip()
+        return str(st.secrets.get("DASHBOARD_PASSWORD", "")).strip()
     except Exception:
         return ""
 
 
-def send_telegram_message(message: str, chat_id: str = "") -> bool:
-    token = _get_secret("TELEGRAM_BOT_TOKEN")
-    target_chat = (chat_id or _get_secret("TELEGRAM_CHAT_ID") or DEFAULT_CHAT_ID).strip()
-    if not token or not target_chat:
-        return False
+def check_password() -> bool:
+    expected = _get_password()
+    if not expected:
+        return True
+    if st.session_state.get("auth_ok"):
+        return True
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode({
-        "chat_id": target_chat,
-        "text": message,
-        "parse_mode": "Markdown",
-    }).encode("utf-8")
-
-    req = urllib.request.Request(url, data=payload, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-            return '"ok":true' in body.lower()
-    except urllib.error.HTTPError:
-        payload_plain = urllib.parse.urlencode({"chat_id": target_chat, "text": message}).encode("utf-8")
-        req_plain = urllib.request.Request(url, data=payload_plain, method="POST")
-        try:
-            with urllib.request.urlopen(req_plain, timeout=20) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")
-                return '"ok":true' in body.lower()
-        except Exception as e:
-            print("Telegram send error:", e)
-            return False
-    except Exception as e:
-        print("Telegram send error:", e)
-        return False
-
-
-def send_telegram_report(report_or_force=False) -> bool:
-    if isinstance(report_or_force, dict):
-        msg = build_telegram_report(report_or_force)
-        return send_telegram_message(msg)
+    st.markdown("### تسجيل الدخول — MK System Trading")
+    pw_input = st.text_input("كلمة المرور", type="password")
+    if st.button("دخول"):
+        if pw_input == expected:
+            st.session_state["auth_ok"] = True
+            st.rerun()
+        else:
+            st.error("كلمة المرور غير صحيحة.")
     return False
 
 
-def build_telegram_report(report: dict) -> str:
-    if not isinstance(report, dict):
-        return "MK System EGX Monitor — لا يوجد تقرير."
-    rows = report.get("rows", [])
-    liq = "تحذير سيولة" if report.get("liquidity_warning") else "سيولة طبيعية"
-    lines = [
-        "*MK System Trading — EGX Monitor*",
-        f"الحالة: {liq} | عدد الأسهم: {len(rows)}",
-    ]
-    for r in rows[:10]:
-        lines.append(
-            f"• {r.get('name', '')} ({r.get('symbol', '')}): {r.get('price', 0)} | هبوط سنتين: -{r.get('drop_pct', 0)}%"
-        )
-    return "\n".join(lines)
+if not check_password():
+    st.stop()
 
-
-def _read_cache_file(cache_file: Path):
-    if not cache_file.exists():
-        return []
-    try:
-        cached = json.loads(cache_file.read_text(encoding="utf-8"))
-        if isinstance(cached, list):
-            return [float(x) for x in cached]
-    except Exception:
-        pass
-    return []
-
-
-def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 86400):
-    global _RATE_LIMITED_UNTIL
-    safe_name = yf_symbol.replace("/", "_").replace("^", "IDX_")
-    cache_file = CACHE_DIR / f"{safe_name}.json"
-    cached_closes = _read_cache_file(cache_file)
-
-    if cache_file.exists() and cached_closes:
-        try:
-            age = time.time() - cache_file.stat().st_mtime
-            if age < max_age_sec:
-                return cached_closes
-        except Exception:
-            pass
-
-    if time.time() < _RATE_LIMITED_UNTIL:
-        return cached_closes
-
-    closes = []
-    candidates = [yf_symbol]
-    if not yf_symbol.endswith(".CA") and not yf_symbol.startswith("^"):
-        candidates.append(f"{yf_symbol}.CA")
-
-    for sym in candidates:
-        try:
-            hist = yf.Ticker(sym).history(period="2y", interval="1d")
-            if hist is not None and not hist.empty and "Close" in hist.columns:
-                series = hist["Close"].dropna()
-                if not series.empty:
-                    closes = [float(x) for x in series.tolist()]
-                    break
-        except Exception as e:
-            msg = str(e).lower()
-            if "429" in msg or "rate limit" in msg or "too many requests" in msg:
-                _RATE_LIMITED_UNTIL = time.time() + 1800
-                break
-            continue
-
-    if closes:
-        try:
-            cache_file.write_text(json.dumps(closes), encoding="utf-8")
-        except Exception:
-            pass
-        return closes
-
-    return cached_closes
-
-
-def _calc_fv_rating(price: float, fv: float) -> str:
-    if price <= 0 or fv <= 0:
-        return "غير متاح"
-    disc_pct = ((fv - price) / fv) * 100.0
-    if disc_pct >= 25.0:
-        return "ممتاز"
-    if disc_pct >= 15.0:
-        return "جيد جداً"
-    if disc_pct >= 5.0:
-        return "جيد"
-    if disc_pct >= -5.0:
-        return "مقبول"
-    if disc_pct >= -15.0:
-        return "ضعيف"
-    return "ضعيف جداً"
-
-
-def evaluate_universe(watchlist=None, volume_data=None):
-    rows = []
-    sector_buckets = {}
-
-    fundamentals_cache = load_json(DATA_DIR / "fundamentals.json", {})
-    if not isinstance(fundamentals_cache, dict):
-        fundamentals_cache = {}
-
-    indices = (watchlist or {}).get("indices", {}) if isinstance(watchlist, dict) else {}
-    for idx_name, items in indices.items():
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            symbol = str(item.get("symbol", "")).strip()
-            yf_symbol = str(item.get("yf_symbol") or item.get("ticker") or symbol).strip()
-            name = str(item.get("name") or symbol).strip()
-            sector = str(item.get("sector") or "عام").strip()
-
-            price = float(item.get("price", 0) or 0)
-            drop_2y = float(item.get("drop_pct", 0) or 0)
-            drop_1y = float(item.get("drop_1y_pct", drop_2y) or 0)
-            drop_3m = float(item.get("drop_3m_pct", drop_2y) or 0)
-            ret_1w = float(item.get("ret_1w_pct", 0) or 0)
-            ret_3m = float(item.get("ret_3m_pct", 0) or 0)
-            high_2y = price
-
-            if yf_symbol:
-                closes = _fetch_history_cached(yf_symbol)
-                if closes:
-                    price = float(closes[-1])
-                    high_2y = max(closes)
-                    drop_2y = max(0.0, ((high_2y - price) / high_2y) * 100.0) if high_2y > 0 else 0.0
-
-                    closes_1y = closes[-252:]
-                    high_1y = max(closes_1y)
-                    drop_1y = max(0.0, ((high_1y - price) / high_1y) * 100.0) if high_1y > 0 else 0.0
-
-                    closes_3m = closes[-63:]
-                    high_3m = max(closes_3m)
-                    drop_3m = max(0.0, ((high_3m - price) / high_3m) * 100.0) if high_3m > 0 else 0.0
-                    if len(closes_3m) >= 2 and closes_3m[0] > 0:
-                        ret_3m = ((price - closes_3m[0]) / closes_3m[0]) * 100.0
-
-                    closes_1w = closes[-5:]
-                    if len(closes_1w) >= 2 and closes_1w[0] > 0:
-                        ret_1w = ((price - closes_1w[0]) / closes_1w[0]) * 100.0
-
-            raw_fv = item.get("fair_value", 0)
-            try:
-                fair_value = float(raw_fv or 0)
-            except (TypeError, ValueError):
-                fair_value = 0.0
-
-            if fair_value <= 0:
-                f_entry = fundamentals_cache.get(symbol) or fundamentals_cache.get(yf_symbol) or {}
-                if isinstance(f_entry, dict):
-                    try:
-                        fair_value = float(f_entry.get("fair_value", 0) or 0)
-                    except (TypeError, ValueError):
-                        fair_value = 0.0
-
-            if fair_value <= 0 and price > 0 and high_2y > 0:
-                fair_value = round(high_2y * 0.9, 2)
-
-            fv_disc_pct = round(((fair_value - price) / fair_value) * 100.0, 2) if (price > 0 and fair_value > 0) else 0.0
-            fv_rating = _calc_fv_rating(price, fair_value)
-
-            row = {
-                "index": idx_name,
-                "symbol": symbol,
-                "name": name,
-                "sector": sector,
-                "price": round(price, 2),
-                "drop_pct": round(drop_2y, 2),
-                "drop_1y_pct": round(drop_1y, 2),
-                "drop_3m_pct": round(drop_3m, 2),
-                "ret_1w_pct": round(ret_1w, 2),
-                "ret_3m_pct": round(ret_3m, 2),
-                "fair_value": fair_value if fair_value > 0 else "-",
-                "fv_disc_pct": fv_disc_pct,
-                "fv_rating": fv_rating,
-                "overall_verdict": item.get("overall_verdict", "متوسط"),
-                "decision": item.get("decision", "WATCHLIST_ONLY"),
-                "comment": item.get("comment", ""),
-            }
-            rows.append(row)
-            sector_buckets.setdefault(sector, []).append(row)
-
-    sector_stats = []
-    sector_weakness = {}
-    for sec, sec_rows in sector_buckets.items():
-        avg_1w = sum(r["ret_1w_pct"] for r in sec_rows) / len(sec_rows)
-        avg_3m = sum(r["ret_3m_pct"] for r in sec_rows) / len(sec_rows)
-        avg_drop_2y = sum(r["drop_pct"] for r in sec_rows) / len(sec_rows)
-        is_weak = avg_1w < 0 and avg_3m < 0
-        sector_weakness[sec] = is_weak
-        sector_stats.append({
-            "sector": sec,
-            "stocks_count": len(sec_rows),
-            "week_1_change_pct": round(avg_1w, 2),
-            "months_3_change_pct": round(avg_3m, 2),
-            "avg_drop_2y_pct": round(avg_drop_2y, 2),
-            "sector_weak": is_weak,
-        })
-
-    sessions = (volume_data or {}).get("sessions", []) if isinstance(volume_data, dict) else []
-    last_3 = [float(s.get("stocks_turnover_egp", 0) or 0) for s in sessions[-3:]]
-    liquidity_warning = len(last_3) >= 3 and all(v < 10e9 for v in last_3)
-
-    return {
-        "rows": rows,
-        "sector_stats": sector_stats,
-        "sector_weakness": sector_weakness,
-        "last_3_sessions_egp": last_3,
-        "liquidity_warning": liquidity_warning,
+st.markdown(
+    """
+    <style>
+    .stApp { background-color: #0b0d10; color: #f5f5f5; }
+    .mks-card {
+        background: #141820;
+        border: 1px solid #2b313c;
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
     }
+    .mks-gold { color: #d4af37; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+logo_path = BASE_DIR / "assets" / "logo.png"
+
+watchlist_path = DATA_DIR / "watchlist.json"
+volume_path = DATA_DIR / "volume_history.json"
+
+watchlist = load_json(watchlist_path, {"indices": {}})
+volume_data = load_json(volume_path, {"sessions": []})
+
+with st.sidebar:
+    st.markdown("### التحكم وتليجرام")
+    if st.button("تحديث الأسعار الآن", use_container_width=True):
+        st.cache_data.clear()
+        st.session_state.pop("egx_report", None)
+        st.rerun()
+
+    if st.button("إرسال التقرير لتليجرام", use_container_width=True):
+        rep = st.session_state.get("egx_report")
+        if rep:
+            ok = send_telegram_report(rep)
+            st.success("تم الإرسال." if ok else "تعذر الإرسال.")
+
+    st.divider()
+    st.markdown("### تحديث سيولة جلسة اليوم (الأحد–الخميس)")
+    session_date = st.text_input("تاريخ الجلسة", value="2026-12-29")
+    turnover_b = st.number_input("حجم تداول الأسهم (مليار جنيه)", min_value=0.0, value=9.50, step=0.25)
+    if st.button("حفظ الجلسة", use_container_width=True):
+        sessions = volume_data.get("sessions", [])
+        if not isinstance(sessions, list):
+            sessions = []
+        sessions.append({
+            "date": session_date,
+            "stocks_turnover_egp": float(turnover_b) * 1e9,
+        })
+        volume_data["sessions"] = sessions
+        save_json(volume_path, volume_data)
+        st.session_state.pop("egx_report", None)
+        st.success("تم حفظ الجلسة.")
+        st.rerun()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_report(watchlist_data: dict, volume_raw: dict) -> dict:
+    return evaluate_universe(watchlist_data, volume_raw)
+
+
+report = st.session_state.get("egx_report")
+if not report:
+    with st.spinner("جاري تحميل بيانات السوق..."):
+        report = _cached_report(watchlist, volume_data)
+        st.session_state["egx_report"] = report
+
+col_logo, col_title, col_liq = st.columns([1.2, 4.3, 2.0])
+with col_logo:
+    if logo_path.exists():
+        st.image(str(logo_path), use_container_width=True)
+with col_title:
+    st.markdown("## MK System Trading — EGX Monitor")
+    st.caption("متابعة EGX30 وEGX70 والقطاعات • بيانات مجانية مع كاش محلي وتقييم لفظي للأساسيات والقمم")
+with col_liq:
+    liq_label = "تحذير سيولة" if report.get("liquidity_warning") else "سيولة طبيعية"
+    st.markdown(f'<div class="mks-card" style="text-align:center;"><strong>{liq_label}</strong></div>', unsafe_allow_html=True)
+
+rows = report.get("rows", []) if isinstance(report, dict) else []
+if not rows:
+    st.warning("لا توجد بيانات متاحة حالياً. تأكد من الاتصال أو وجود كاش محلي.")
+    st.stop()
+
+# بطاقات أفضل الأسهم من حيث تقييم القيمة العادلة
+top_cards = sorted(
+    rows,
+    key=lambda r: float(r.get("fv_disc_pct", 0) or 0),
+    reverse=True,
+)[:3]
+
+card_cols = st.columns(3)
+for idx, r in enumerate(top_cards):
+    with card_cols[idx]:
+        fv_val = r.get("fair_value", "-")
+        fv_rating = r.get("fv_rating", "غير متاح")
+        st.markdown(
+            f"""
+            <div class="mks-card">
+                <div class="mks-gold"><strong>{r.get('name', '')}</strong> ({r.get('symbol', '')})</div>
+                <div>السعر: <strong>{r.get('price', 0)}</strong></div>
+                <div>القيمة العادلة: <strong>{fv_val}</strong> ({fv_rating})</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+st.divider()
+
+f1, f2, f3 = st.columns(3)
+indices_opts = ["الكل"] + sorted({str(r.get("index", "")) for r in rows if r.get("index")})
+sectors_opts = ["الكل"] + sorted({str(r.get("sector", "")) for r in rows if r.get("sector")})
+verdicts_opts = ["الكل"] + sorted({str(r.get("overall_verdict", "")) for r in rows if r.get("overall_verdict")})
+
+sel_idx = f1.selectbox("المؤشر", indices_opts)
+sel_sec = f2.selectbox("القطاع", sectors_opts)
+sel_ver = f3.selectbox("التقييم الشامل", verdicts_opts)
+
+filtered = [
+    r for r in rows
+    if (sel_idx == "الكل" or r.get("index") == sel_idx)
+    and (sel_sec == "الكل" or r.get("sector") == sel_sec)
+    and (sel_ver == "الكل" or r.get("overall_verdict") == sel_ver)
+]
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("الأسهم المعروضة", len(filtered))
+good_count = sum(1 for r in filtered if r.get("fv_rating") in ("ممتاز", "جيد جداً", "جيد"))
+m2.metric("أسهم تقييمها كويس", good_count)
+sector_weakness = report.get("sector_weakness", {})
+weak_sectors = sum(1 for v in sector_weakness.values() if v)
+m3.metric("قطاعات في تراجع", weak_sectors)
+max_drop = max((float(r.get("drop_pct", 0) or 0) for r in filtered), default=0.0)
+m4.metric("أكبر خصم من قمة سنتين", f"{max_drop:.2f}%")
+
+tab_table, tab_cards, tab_sectors = st.tabs([
+    "جدول الأسهم المفلتر",
+    "بطاقة السهم التفصيلية",
+    "أداء القطاعات (أسبوع / 3 شهور / سنتين)",
+])
+
+with tab_table:
+    table_rows = [
+        {
+            "المؤشر": r.get("index", ""),
+            "الرمز": r.get("symbol", ""),
+            "السهم": r.get("name", ""),
+            "القطاع": r.get("sector", ""),
+            "السعر": r.get("price", 0),
+            "التقييم الشامل": r.get("overall_verdict", ""),
+            "القيمة العادلة": r.get("fair_value", "-"),
+            "تقييم القيمة العادلة": r.get("fv_rating", "غير متاح"),
+            "تغير سنتين": f"-{r.get('drop_pct', 0)}%",
+            "تغير سنة": f"-{r.get('drop_1y_pct', 0)}%",
+            "تغير 3 شهور": f"{r.get('ret_3m_pct', 0)}%",
+        }
+        for r in filtered
+    ]
+    st.dataframe(table_rows, use_container_width=True, hide_index=True)
+
+with tab_cards:
+    for r in filtered:
+        st.markdown(
+            f"""
+            <div class="mks-card">
+                <strong>{r.get('name', '')}</strong> ({r.get('symbol', '')}) — {r.get('sector', '')}<br>
+                السعر: {r.get('price', 0)} | القيمة العادلة: {r.get('fair_value', '-')} ({r.get('fv_rating', 'غير متاح')})<br>
+                هبوط سنتين: -{r.get('drop_pct', 0)}% | تغير 3 شهور: {r.get('ret_3m_pct', 0)}%
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+with tab_sectors:
+    sector_stats = report.get("sector_stats", [])
+    if sector_stats:
+        st.dataframe(sector_stats, use_container_width=True, hide_index=True)
+    else:
+        st.info("لا توجد بيانات قطاعات حالياً.")
