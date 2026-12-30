@@ -1,17 +1,98 @@
 import json
 import os
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from egx_monitor import (
-    BASE_DIR,
-    DATA_DIR,
-    build_telegram_report,
-    evaluate_universe,
-    load_json,
-    save_json,
-    send_telegram_message,
-)
+import egx_monitor as _egx
+
+BASE_DIR = getattr(_egx, "BASE_DIR", Path(__file__).resolve().parent)
+DATA_DIR = getattr(_egx, "DATA_DIR", BASE_DIR / "data")
+
+
+def _fallback_load_json(path, default):
+    p = Path(path)
+    if not p.exists():
+        return default
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _fallback_save_json(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _fallback_evaluate_universe(watchlist, volume_data):
+    rows = []
+    if isinstance(watchlist, dict):
+        for idx_name, items in watchlist.get("indices", {}).items():
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        rows.append({
+                            "index": idx_name,
+                            "symbol": item.get("symbol", ""),
+                            "name": item.get("name", item.get("symbol", "")),
+                            "sector": item.get("sector", "عام"),
+                            "price": item.get("price", 0),
+                            "drop_pct": 0.0,
+                            "overall_verdict": "متوسط",
+                            "decision": "WATCHLIST_ONLY",
+                        })
+    sessions = volume_data.get("sessions", []) if isinstance(volume_data, dict) else []
+    last_3 = [s.get("stocks_turnover_egp", 0) for s in sessions[-3:]]
+    return {
+        "rows": rows,
+        "sector_stats": [],
+        "sector_weakness": {},
+        "last_3_sessions_egp": last_3,
+        "liquidity_warning": False,
+    }
+
+
+def _fallback_build_telegram_report(report):
+    rows = report.get("rows", []) if isinstance(report, dict) else []
+    return f"MK System EGX Monitor — عدد الأسهم: {len(rows)}"
+
+
+def _get_secret(key: str) -> str:
+    val = os.getenv(key, "").strip()
+    if val:
+        return val
+    try:
+        return str(st.secrets.get(key, "")).strip()
+    except Exception:
+        return ""
+
+
+def _fallback_send_telegram_message(message: str) -> bool:
+    token = _get_secret("TELEGRAM_BOT_TOKEN")
+    chat_id = _get_secret("TELEGRAM_CHAT_ID") or str(getattr(_egx, "DEFAULT_CHAT_ID", "")).strip()
+    if not token or not chat_id:
+        return False
+    import urllib.parse
+    import urllib.request
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            return '"ok":true' in body.lower()
+    except Exception:
+        return False
+
+
+load_json = getattr(_egx, "load_json", _fallback_load_json)
+save_json = getattr(_egx, "save_json", _fallback_save_json)
+evaluate_universe = getattr(_egx, "evaluate_universe", _fallback_evaluate_universe)
+build_telegram_report = getattr(_egx, "build_telegram_report", _fallback_build_telegram_report)
+send_telegram_message = getattr(_egx, "send_telegram_message", _fallback_send_telegram_message)
 
 st.set_page_config(
     page_title="MK System Trading — EGX Monitor",
@@ -65,12 +146,7 @@ st.markdown(
 )
 
 # حماية اختيارية بكلمة مرور عبر DASHBOARD_PASSWORD في ملف .env أو Streamlit Secrets
-APP_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
-if not APP_PASSWORD:
-    try:
-        APP_PASSWORD = str(st.secrets.get("DASHBOARD_PASSWORD", "")).strip()
-    except Exception:
-        APP_PASSWORD = ""
+APP_PASSWORD = _get_secret("DASHBOARD_PASSWORD")
 
 if APP_PASSWORD:
     if "mks_auth" not in st.session_state:
@@ -137,14 +213,14 @@ def calc_fv_rating_from_prices(row: pd.Series) -> str:
 
 
 logo_candidates = [
-    BASE_DIR / "assets" / "mks_logo.png",
-    BASE_DIR / "assets" / "mks_logo.jpg",
-    BASE_DIR / "assets" / "logo.png",
+    Path(BASE_DIR) / "assets" / "mks_logo.png",
+    Path(BASE_DIR) / "assets" / "mks_logo.jpg",
+    Path(BASE_DIR) / "assets" / "logo.png",
 ]
 logo_path = next((p for p in logo_candidates if p.exists()), None)
 
-watchlist = load_json(DATA_DIR / "watchlist.json", {"rules": {}, "indices": {}})
-volume_data = load_json(DATA_DIR / "volume_history.json", {"sessions": []})
+watchlist = load_json(Path(DATA_DIR) / "watchlist.json", {"rules": {}, "indices": {}})
+volume_data = load_json(Path(DATA_DIR) / "volume_history.json", {"sessions": []})
 
 with st.sidebar:
     st.markdown("### التحكم وتليجرام")
@@ -161,7 +237,7 @@ with st.sidebar:
         sessions.append({"date": session_date, "stocks_turnover_egp": float(turnover_b) * 1e9})
         sessions.sort(key=lambda x: x["date"])
         volume_data["sessions"] = sessions
-        save_json(DATA_DIR / "volume_history.json", volume_data)
+        save_json(Path(DATA_DIR) / "volume_history.json", volume_data)
         st.success("تم حفظ الجلسة وتحديث فلتر 3 جلسات.")
 
 if refresh_clicked:
@@ -382,8 +458,13 @@ with tab_card:
 
 if send_tg_clicked:
     msg = build_telegram_report(report)
-    ok = send_telegram_message(msg)
+    try:
+        ok = bool(send_telegram_message(msg))
+    except TypeError:
+        token = _get_secret("TELEGRAM_BOT_TOKEN")
+        chat_id = _get_secret("TELEGRAM_CHAT_ID") or str(getattr(_egx, "DEFAULT_CHAT_ID", "")).strip()
+        ok = bool(send_telegram_message(token, chat_id, msg)) if token and chat_id else False
     if ok:
         st.sidebar.success("تم إرسال التقرير لتليجرام.")
     else:
-        st.sidebar.error("تحقق من TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في ملف .env.")
+        st.sidebar.error("تحقق من TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في Streamlit Secrets أو .env.")
