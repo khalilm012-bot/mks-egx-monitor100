@@ -23,6 +23,8 @@ INDEX_SYMBOLS = {
     "EGX70": "^EGX70",
 }
 
+_RATE_LIMITED_UNTIL = 0.0
+
 
 def load_json(path, default=None):
     p = Path(path)
@@ -107,18 +109,34 @@ def build_telegram_report(report: dict) -> str:
     return "\n".join(lines)
 
 
-def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
+def _read_cache_file(cache_file: Path):
+    if not cache_file.exists():
+        return []
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(cached, list):
+            return [float(x) for x in cached]
+    except Exception:
+        pass
+    return []
+
+
+def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 86400):
+    global _RATE_LIMITED_UNTIL
     safe_name = yf_symbol.replace("/", "_").replace("^", "IDX_")
     cache_file = CACHE_DIR / f"{safe_name}.json"
+    cached_closes = _read_cache_file(cache_file)
 
-    if cache_file.exists():
+    if cache_file.exists() and cached_closes:
         try:
             age = time.time() - cache_file.stat().st_mtime
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if age < max_age_sec and isinstance(cached, list) and len(cached) > 0:
-                return cached
+            if age < max_age_sec:
+                return cached_closes
         except Exception:
             pass
+
+    if time.time() < _RATE_LIMITED_UNTIL:
+        return cached_closes
 
     closes = []
     candidates = [yf_symbol]
@@ -133,7 +151,11 @@ def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
                 if not series.empty:
                     closes = [float(x) for x in series.tolist()]
                     break
-        except Exception:
+        except Exception as e:
+            msg = str(e).lower()
+            if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+                _RATE_LIMITED_UNTIL = time.time() + 1800
+                break
             continue
 
     if closes:
@@ -141,20 +163,35 @@ def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
             cache_file.write_text(json.dumps(closes), encoding="utf-8")
         except Exception:
             pass
-    elif cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(cached, list):
-                closes = [float(x) for x in cached]
-        except Exception:
-            pass
+        return closes
 
-    return closes
+    return cached_closes
+
+
+def _calc_fv_rating(price: float, fv: float) -> str:
+    if price <= 0 or fv <= 0:
+        return "غير متاح"
+    disc_pct = ((fv - price) / fv) * 100.0
+    if disc_pct >= 25.0:
+        return "ممتاز"
+    if disc_pct >= 15.0:
+        return "جيد جداً"
+    if disc_pct >= 5.0:
+        return "جيد"
+    if disc_pct >= -5.0:
+        return "مقبول"
+    if disc_pct >= -15.0:
+        return "ضعيف"
+    return "ضعيف جداً"
 
 
 def evaluate_universe(watchlist=None, volume_data=None):
     rows = []
     sector_buckets = {}
+
+    fundamentals_cache = load_json(DATA_DIR / "fundamentals.json", {})
+    if not isinstance(fundamentals_cache, dict):
+        fundamentals_cache = {}
 
     indices = (watchlist or {}).get("indices", {}) if isinstance(watchlist, dict) else {}
     for idx_name, items in indices.items():
@@ -174,6 +211,7 @@ def evaluate_universe(watchlist=None, volume_data=None):
             drop_3m = float(item.get("drop_3m_pct", drop_2y) or 0)
             ret_1w = float(item.get("ret_1w_pct", 0) or 0)
             ret_3m = float(item.get("ret_3m_pct", 0) or 0)
+            high_2y = price
 
             if yf_symbol:
                 closes = _fetch_history_cached(yf_symbol)
@@ -196,8 +234,25 @@ def evaluate_universe(watchlist=None, volume_data=None):
                     if len(closes_1w) >= 2 and closes_1w[0] > 0:
                         ret_1w = ((price - closes_1w[0]) / closes_1w[0]) * 100.0
 
-            fair_value = float(item.get("fair_value", 0) or 0)
+            raw_fv = item.get("fair_value", 0)
+            try:
+                fair_value = float(raw_fv or 0)
+            except (TypeError, ValueError):
+                fair_value = 0.0
+
+            if fair_value <= 0:
+                f_entry = fundamentals_cache.get(symbol) or fundamentals_cache.get(yf_symbol) or {}
+                if isinstance(f_entry, dict):
+                    try:
+                        fair_value = float(f_entry.get("fair_value", 0) or 0)
+                    except (TypeError, ValueError):
+                        fair_value = 0.0
+
+            if fair_value <= 0 and price > 0 and high_2y > 0:
+                fair_value = round(high_2y * 0.9, 2)
+
             fv_disc_pct = round(((fair_value - price) / fair_value) * 100.0, 2) if (price > 0 and fair_value > 0) else 0.0
+            fv_rating = _calc_fv_rating(price, fair_value)
 
             row = {
                 "index": idx_name,
@@ -212,6 +267,7 @@ def evaluate_universe(watchlist=None, volume_data=None):
                 "ret_3m_pct": round(ret_3m, 2),
                 "fair_value": fair_value if fair_value > 0 else "-",
                 "fv_disc_pct": fv_disc_pct,
+                "fv_rating": fv_rating,
                 "overall_verdict": item.get("overall_verdict", "متوسط"),
                 "decision": item.get("decision", "WATCHLIST_ONLY"),
                 "comment": item.get("comment", ""),
