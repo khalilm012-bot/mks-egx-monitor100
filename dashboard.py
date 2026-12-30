@@ -61,7 +61,46 @@ st.markdown(
         padding: 14px 16px;
         margin-bottom: 10px;
     }
-    .mks-gold { color: #d4af37; }
+    .mks-gold { color: #e5c158; }
+
+    .mks-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+        margin: 10px 0 18px 0;
+    }
+    .mks-kpi {
+        background: #141820;
+        border: 1px solid #2c3340;
+        border-radius: 12px;
+        padding: 14px 16px;
+    }
+    .mks-kpi-label {
+        font-size: 0.95rem;
+        font-weight: 700;
+        margin-bottom: 6px;
+        letter-spacing: 0.2px;
+    }
+    .mks-kpi-val {
+        font-size: 2rem;
+        font-weight: 800;
+        line-height: 1.15;
+    }
+    .kpi-gold { color: #e5c158; }
+    .kpi-green { color: #2ecc71; }
+    .kpi-pink { color: #ff6b9d; }
+    .kpi-white { color: #ffffff; }
+
+    .stTabs [data-baseweb="tab"] {
+        color: #cbd5e1 !important;
+        font-weight: 700;
+    }
+    .stTabs [aria-selected="true"] {
+        color: #e5c158 !important;
+    }
+    @media (max-width: 900px) {
+        .mks-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -77,12 +116,12 @@ volume_data = load_json(volume_path, {"sessions": []})
 
 with st.sidebar:
     st.markdown("### التحكم وتليجرام")
-    if st.button("تحديث الأسعار الآن", use_container_width=True):
+    if st.button("تحديث الأسعار الآن", width="stretch"):
         st.cache_data.clear()
         st.session_state.pop("egx_report", None)
         st.rerun()
 
-    if st.button("إرسال التقرير لتليجرام", use_container_width=True):
+    if st.button("إرسال التقرير لتليجرام", width="stretch"):
         rep = st.session_state.get("egx_report")
         if rep:
             ok = send_telegram_report(rep)
@@ -92,7 +131,7 @@ with st.sidebar:
     st.markdown("### تحديث سيولة جلسة اليوم (الأحد–الخميس)")
     session_date = st.text_input("تاريخ الجلسة", value="2026-12-29")
     turnover_b = st.number_input("حجم تداول الأسهم (مليار جنيه)", min_value=0.0, value=9.50, step=0.25)
-    if st.button("حفظ الجلسة", use_container_width=True):
+    if st.button("حفظ الجلسة", width="stretch"):
         sessions = volume_data.get("sessions", [])
         if not isinstance(sessions, list):
             sessions = []
@@ -121,20 +160,23 @@ if not report:
 col_logo, col_title, col_liq = st.columns([1.2, 4.3, 2.0])
 with col_logo:
     if logo_path.exists():
-        st.image(str(logo_path), use_container_width=True)
+        st.image(str(logo_path), width="stretch")
 with col_title:
     st.markdown("## MK System Trading — EGX Monitor")
     st.caption("متابعة EGX30 وEGX70 والقطاعات • بيانات مجانية مع كاش محلي وتقييم لفظي للأساسيات والقمم")
 with col_liq:
     liq_label = "تحذير سيولة" if report.get("liquidity_warning") else "سيولة طبيعية"
-    st.markdown(f'<div class="mks-card" style="text-align:center;"><strong>{liq_label}</strong></div>', unsafe_allow_html=True)
+    liq_color = "#ff6b9d" if report.get("liquidity_warning") else "#2ecc71"
+    st.markdown(
+        f'<div class="mks-card" style="text-align:center;color:{liq_color};"><strong>{liq_label}</strong></div>',
+        unsafe_allow_html=True,
+    )
 
 rows = report.get("rows", []) if isinstance(report, dict) else []
 if not rows:
     st.warning("لا توجد بيانات متاحة حالياً. تأكد من الاتصال أو وجود كاش محلي.")
     st.stop()
 
-# بطاقات أفضل الأسهم من حيث تقييم القيمة العادلة
 top_cards = sorted(
     rows,
     key=lambda r: float(r.get("fv_disc_pct", 0) or 0),
@@ -151,7 +193,7 @@ for idx, r in enumerate(top_cards):
             <div class="mks-card">
                 <div class="mks-gold"><strong>{r.get('name', '')}</strong> ({r.get('symbol', '')})</div>
                 <div>السعر: <strong>{r.get('price', 0)}</strong></div>
-                <div>القيمة العادلة: <strong>{fv_val}</strong> ({fv_rating})</div>
+                <div>القيمة العادلة: <strong class="kpi-green">{fv_val}</strong> ({fv_rating})</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -175,15 +217,35 @@ filtered = [
     and (sel_ver == "الكل" or r.get("overall_verdict") == sel_ver)
 ]
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("الأسهم المعروضة", len(filtered))
+shown_count = len(filtered)
 good_count = sum(1 for r in filtered if r.get("fv_rating") in ("ممتاز", "جيد جداً", "جيد"))
-m2.metric("أسهم تقييمها كويس", good_count)
 sector_weakness = report.get("sector_weakness", {})
 weak_sectors = sum(1 for v in sector_weakness.values() if v)
-m3.metric("قطاعات في تراجع", weak_sectors)
 max_drop = max((float(r.get("drop_pct", 0) or 0) for r in filtered), default=0.0)
-m4.metric("أكبر خصم من قمة سنتين", f"{max_drop:.2f}%")
+
+st.markdown(
+    f"""
+    <div class="mks-kpi-grid">
+        <div class="mks-kpi">
+            <div class="mks-kpi-label kpi-gold">الأسهم المعروضة</div>
+            <div class="mks-kpi-val kpi-gold">{shown_count}</div>
+        </div>
+        <div class="mks-kpi">
+            <div class="mks-kpi-label kpi-green">أسهم تقييمها كويس</div>
+            <div class="mks-kpi-val kpi-green">{good_count}</div>
+        </div>
+        <div class="mks-kpi">
+            <div class="mks-kpi-label kpi-pink">قطاعات في تراجع</div>
+            <div class="mks-kpi-val kpi-pink">{weak_sectors}</div>
+        </div>
+        <div class="mks-kpi">
+            <div class="mks-kpi-label kpi-white">أكبر خصم من قمة سنتين</div>
+            <div class="mks-kpi-val kpi-white">{max_drop:.2f}%</div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 tab_table, tab_cards, tab_sectors = st.tabs([
     "جدول الأسهم المفلتر",
@@ -208,16 +270,16 @@ with tab_table:
         }
         for r in filtered
     ]
-    st.dataframe(table_rows, use_container_width=True, hide_index=True)
+    st.dataframe(table_rows, width="stretch", hide_index=True)
 
 with tab_cards:
     for r in filtered:
         st.markdown(
             f"""
             <div class="mks-card">
-                <strong>{r.get('name', '')}</strong> ({r.get('symbol', '')}) — {r.get('sector', '')}<br>
-                السعر: {r.get('price', 0)} | القيمة العادلة: {r.get('fair_value', '-')} ({r.get('fv_rating', 'غير متاح')})<br>
-                هبوط سنتين: -{r.get('drop_pct', 0)}% | تغير 3 شهور: {r.get('ret_3m_pct', 0)}%
+                <strong class="mks-gold">{r.get('name', '')}</strong> ({r.get('symbol', '')}) — {r.get('sector', '')}<br>
+                السعر: {r.get('price', 0)} | القيمة العادلة: <span class="kpi-green">{r.get('fair_value', '-')}</span> ({r.get('fv_rating', 'غير متاح')})<br>
+                هبوط سنتين: <span class="kpi-pink">-{r.get('drop_pct', 0)}%</span> | تغير 3 شهور: {r.get('ret_3m_pct', 0)}%
             </div>
             """,
             unsafe_allow_html=True,
@@ -226,6 +288,6 @@ with tab_cards:
 with tab_sectors:
     sector_stats = report.get("sector_stats", [])
     if sector_stats:
-        st.dataframe(sector_stats, use_container_width=True, hide_index=True)
+        st.dataframe(sector_stats, width="stretch", hide_index=True)
     else:
         st.info("لا توجد بيانات قطاعات حالياً.")
