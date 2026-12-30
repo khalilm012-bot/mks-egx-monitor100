@@ -23,6 +23,8 @@ INDEX_SYMBOLS = {
     "EGX70": "^EGX70",
 }
 
+_RATE_LIMITED_UNTIL = 0.0
+
 
 def load_json(path, default=None):
     p = Path(path)
@@ -107,18 +109,34 @@ def build_telegram_report(report: dict) -> str:
     return "\n".join(lines)
 
 
-def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
+def _read_cache_file(cache_file: Path):
+    if not cache_file.exists():
+        return []
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(cached, list):
+            return [float(x) for x in cached]
+    except Exception:
+        pass
+    return []
+
+
+def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 86400):
+    global _RATE_LIMITED_UNTIL
     safe_name = yf_symbol.replace("/", "_").replace("^", "IDX_")
     cache_file = CACHE_DIR / f"{safe_name}.json"
+    cached_closes = _read_cache_file(cache_file)
 
-    if cache_file.exists():
+    if cache_file.exists() and cached_closes:
         try:
             age = time.time() - cache_file.stat().st_mtime
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if age < max_age_sec and isinstance(cached, list) and len(cached) > 0:
-                return cached
+            if age < max_age_sec:
+                return cached_closes
         except Exception:
             pass
+
+    if time.time() < _RATE_LIMITED_UNTIL:
+        return cached_closes
 
     closes = []
     candidates = [yf_symbol]
@@ -133,7 +151,11 @@ def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
                 if not series.empty:
                     closes = [float(x) for x in series.tolist()]
                     break
-        except Exception:
+        except Exception as e:
+            msg = str(e).lower()
+            if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+                _RATE_LIMITED_UNTIL = time.time() + 1800
+                break
             continue
 
     if closes:
@@ -141,15 +163,9 @@ def _fetch_history_cached(yf_symbol: str, max_age_sec: int = 900):
             cache_file.write_text(json.dumps(closes), encoding="utf-8")
         except Exception:
             pass
-    elif cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(cached, list):
-                closes = [float(x) for x in cached]
-        except Exception:
-            pass
+        return closes
 
-    return closes
+    return cached_closes
 
 
 def _calc_fv_rating(price: float, fv: float) -> str:
@@ -173,7 +189,6 @@ def evaluate_universe(watchlist=None, volume_data=None):
     rows = []
     sector_buckets = {}
 
-    # تحميل قيمة عادلة محفوظة إن وجدت في كاش الأساسيات
     fundamentals_cache = load_json(DATA_DIR / "fundamentals.json", {})
     if not isinstance(fundamentals_cache, dict):
         fundamentals_cache = {}
@@ -219,7 +234,6 @@ def evaluate_universe(watchlist=None, volume_data=None):
                     if len(closes_1w) >= 2 and closes_1w[0] > 0:
                         ret_1w = ((price - closes_1w[0]) / closes_1w[0]) * 100.0
 
-            # أولوية القيمة العادلة: watchlist -> fundamentals.json -> تقدير احتياطي من قمة آخر سنتين
             raw_fv = item.get("fair_value", 0)
             try:
                 fair_value = float(raw_fv or 0)
